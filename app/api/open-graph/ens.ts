@@ -38,7 +38,10 @@ const CHAIN_ID = 1;
 
 const UNIVERSAL_RESOLVER_ADDRESS =
   "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe" as const satisfies Address;
-// ENSv2 contracts. Names that have not migrated are still owned in ENSv1.
+// ENSv2 contracts. Names that have not migrated are still owned in ENSv1, and
+// ENSv2 resolves them through ENSV1Resolver.
+const ENSV1_RESOLVER_ADDRESS =
+  "0x394D8EB4a4fDF599384DeAb25F31d111d755c398" as const satisfies Address;
 const ETH_REGISTRY_V2_ADDRESS =
   "0xf60aba43E1f7F3DAB1186Ff03B561401C9Df85E2" as const satisfies Address;
 const UNIVERSAL_HELPER_ADDRESS =
@@ -51,6 +54,13 @@ const NAME_WRAPPER_ADDRESS =
   "0x060f1546642E67c485D56248201feA2f9AB1803C" as const satisfies Address;
 
 const V2_GRACE_PERIOD_SECONDS = 28 * 24 * 60 * 60;
+
+const NO_OWNERSHIP: EnsOwnership = {
+  registryOwner: null,
+  isWrapped: false,
+  registrant: null,
+  expiry: null,
+};
 
 // Tells viem to call CCIP-Read gateways itself, as its own ENS actions do.
 const LOCAL_BATCH_GATEWAY_URL = "x-batch-gateway:true";
@@ -473,7 +483,8 @@ async function loadV2Ownership(
 
 async function loadOwnership(
   normalized: string,
-  node: Hex
+  node: Hex,
+  resolver: Address | null
 ): Promise<EnsOwnership> {
   const cacheKey = normalized.toLowerCase();
   const cached = ownershipCache.get(cacheKey);
@@ -488,13 +499,13 @@ async function loadOwnership(
       return v2Ownership;
     }
   } catch {
-    // The ENSv1 owner of a migrated name is out of date, so show none.
-    return {
-      registryOwner: null,
-      isWrapped: false,
-      registrant: null,
-      expiry: null,
-    };
+    // The name may have migrated, so its ENSv1 owner may be out of date.
+    return NO_OWNERSHIP;
+  }
+
+  // ENSv1 keeps old owners for expired names and for subnames of migrated ones.
+  if (resolver !== ENSV1_RESOLVER_ADDRESS) {
+    return NO_OWNERSHIP;
   }
 
   let registryOwner: string | null = null;
@@ -635,7 +646,7 @@ async function fetchEnsName(input: string): Promise<EnsNamePreview> {
       fetchEnsAvatarUrl(normalized),
       fetchTextRecords(normalized),
       fetchContenthash(normalized, node).catch(() => null),
-      loadOwnership(normalized, node),
+      loadOwnership(normalized, node, resolver),
     ])) as [
       Address | null,
       string | null,

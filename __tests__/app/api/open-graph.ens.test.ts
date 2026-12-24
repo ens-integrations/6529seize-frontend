@@ -35,6 +35,8 @@ const { encodeFunctionResult, getAddress, parseAbi, toHex, zeroAddress } =
   jest.requireActual("viem");
 const { packetToBytes } = jest.requireActual("viem/ens");
 
+const ENSV1_RESOLVER = "0x394D8EB4a4fDF599384DeAb25F31d111d755c398";
+
 const { detectEnsTarget, fetchEnsPreview } = ensModule as {
   detectEnsTarget: (raw: string | null) => any;
   fetchEnsPreview: (target: { kind: string; input: string }) => Promise<any>;
@@ -79,7 +81,7 @@ describe("ENS utilities", () => {
   });
 
   it("fetches ENS name previews", async () => {
-    const resolverAddress = "0x1111111111111111111111111111111111111111";
+    const resolverAddress = ENSV1_RESOLVER;
     const ownerAddress = "0x2222222222222222222222222222222222222222";
     const registrantAddress = "0x3333333333333333333333333333333333333333";
 
@@ -198,9 +200,10 @@ describe("ENS utilities", () => {
 
     async function previewOwnership(
       input: string,
-      reads: Record<string, unknown>
+      reads: Record<string, unknown>,
+      resolver: string | null = ENSV1_RESOLVER
     ) {
-      mockPublicClient.getEnsResolver.mockResolvedValue(null);
+      mockPublicClient.getEnsResolver.mockResolvedValue(resolver);
       mockPublicClient.getEnsAddress.mockResolvedValue(null);
       mockPublicClient.getEnsText.mockResolvedValue(null);
       mockPublicClient.readContract.mockImplementation(
@@ -248,6 +251,34 @@ describe("ENS utilities", () => {
       });
 
       expect(ownership.registryOwner).toBe(owner);
+    });
+
+    it.each([
+      ["an expired name", "expired.eth", null],
+      [
+        "a subname of a migrated name",
+        "old.migrated.eth",
+        "0x1111111111111111111111111111111111111111",
+      ],
+    ])("ignores the old ENSv1 owner of %s", async (_case, input, resolver) => {
+      const ownership = await previewOwnership(
+        input,
+        {
+          getState: { latestOwner: zeroAddress, expiry: 0n },
+          findExactOwner: zeroAddress,
+          owner: staleOwner,
+          ownerOf: staleOwner,
+          nameExpires: 1_700_000_000n,
+        },
+        resolver
+      );
+
+      expect(ownership).toEqual({
+        registryOwner: null,
+        isWrapped: false,
+        registrant: null,
+        expiry: null,
+      });
     });
 
     it("is left out when ENSv2 cannot be read", async () => {
