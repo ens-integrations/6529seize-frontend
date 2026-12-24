@@ -31,7 +31,9 @@ jest.mock("@/app/api/open-graph/tokenUriMetadata", () => ({
 
 const ensModule = require("@/app/api/open-graph/ens");
 
-const { getAddress } = jest.requireActual("viem");
+const { encodeFunctionResult, getAddress, parseAbi, toHex, zeroAddress } =
+  jest.requireActual("viem");
+const { packetToBytes } = jest.requireActual("viem/ens");
 
 const { detectEnsTarget, fetchEnsPreview } = ensModule as {
   detectEnsTarget: (raw: string | null) => any;
@@ -80,7 +82,6 @@ describe("ENS utilities", () => {
     const resolverAddress = "0x1111111111111111111111111111111111111111";
     const ownerAddress = "0x2222222222222222222222222222222222222222";
     const registrantAddress = "0x3333333333333333333333333333333333333333";
-    const encodedContenthash = "0x";
 
     mockPublicClient.getEnsResolver.mockResolvedValue(resolverAddress);
     mockPublicClient.getEnsAddress.mockResolvedValue(ownerAddress);
@@ -104,8 +105,11 @@ describe("ENS utilities", () => {
 
     mockPublicClient.readContract.mockImplementation(
       ({ address, functionName }: any) => {
-        if (address === resolverAddress && functionName === "contenthash") {
-          return encodedContenthash;
+        if (functionName === "resolveWithGateways") {
+          return ["0x", resolverAddress];
+        }
+        if (functionName === "getState") {
+          return { latestOwner: zeroAddress, expiry: 0n };
         }
         if (
           functionName === "owner" &&
@@ -143,6 +147,123 @@ describe("ENS utilities", () => {
     expect(preview.ownership.isWrapped).toBe(true);
     expect(preview.ownership.registrant).toBe(registrantAddress);
     expect(preview.ownership.expiry).toBeGreaterThan(0);
+  });
+
+  it("reads the contenthash through the Universal Resolver", async () => {
+    const contentHashMock = jest.requireMock("@ensdomains/content-hash");
+    const cid = "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco";
+    contentHashMock.getCodec.mockReturnValueOnce("ipfs");
+    contentHashMock.decode.mockReturnValueOnce(cid);
+    mockPublicClient.getEnsResolver.mockResolvedValue(null);
+    mockPublicClient.getEnsAddress.mockResolvedValue(null);
+    mockPublicClient.getEnsText.mockResolvedValue(null);
+    mockPublicClient.readContract.mockImplementation(
+      async ({ functionName }: any) => {
+        if (functionName === "resolveWithGateways") {
+          const result = encodeFunctionResult({
+            abi: parseAbi([
+              "function contenthash(bytes32) view returns (bytes)",
+            ]),
+            functionName: "contenthash",
+            result: "0xe301",
+          });
+          return [result, "0x1111111111111111111111111111111111111111"];
+        }
+        throw new Error("Unavailable");
+      }
+    );
+
+    const preview = await fetchEnsPreview({ kind: "name", input: "site.eth" });
+
+    expect(contentHashMock.decode).toHaveBeenCalledWith("0xe301");
+    expect(preview.contenthash).toMatchObject({
+      protocol: "ipfs",
+      decoded: `ipfs://${cid}`,
+    });
+    expect(mockPublicClient.readContract).toHaveBeenCalledWith(
+      expect.objectContaining({
+        address: "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe",
+        args: [
+          toHex(packetToBytes("site.eth")),
+          expect.stringMatching(/^0xbc1c58d1/),
+          ["x-batch-gateway:true"],
+        ],
+      })
+    );
+  });
+
+  describe("ownership", () => {
+    const owner = "0x5555555555555555555555555555555555555555";
+    const staleOwner = "0x6666666666666666666666666666666666666666";
+
+    async function previewOwnership(
+      input: string,
+      reads: Record<string, unknown>
+    ) {
+      mockPublicClient.getEnsResolver.mockResolvedValue(null);
+      mockPublicClient.getEnsAddress.mockResolvedValue(null);
+      mockPublicClient.getEnsText.mockResolvedValue(null);
+      mockPublicClient.readContract.mockImplementation(
+        async ({ functionName }: any) => {
+          if (functionName in reads) {
+            return reads[functionName];
+          }
+          throw new Error("Unavailable");
+        }
+      );
+      const preview = await fetchEnsPreview({ kind: "name", input });
+      return preview.ownership;
+    }
+
+    it("comes from the ENSv2 registry for a name registered there", async () => {
+      const ownership = await previewOwnership("migrated.eth", {
+        getState: { latestOwner: owner, expiry: 1_800_000_000n },
+        owner: staleOwner,
+        ownerOf: staleOwner,
+        nameExpires: 1_700_000_000n,
+      });
+
+      expect(ownership).toEqual({
+        registryOwner: owner,
+        isWrapped: false,
+        registrant: null,
+        expiry: 1_800_000_000,
+        gracePeriodEnds: 1_800_000_000 + 28 * 24 * 60 * 60,
+      });
+    });
+
+    it("comes from the ENSv2 registries for a subname owned there", async () => {
+      const ownership = await previewOwnership("sub.migrated.eth", {
+        findExactOwner: owner,
+        owner: staleOwner,
+      });
+
+      expect(ownership.registryOwner).toBe(owner);
+    });
+
+    it("falls back to ENSv1 for a subname without an ENSv2 owner", async () => {
+      const ownership = await previewOwnership("sub.unmigrated.eth", {
+        findExactOwner: zeroAddress,
+        owner,
+      });
+
+      expect(ownership.registryOwner).toBe(owner);
+    });
+
+    it("is left out when ENSv2 cannot be read", async () => {
+      const ownership = await previewOwnership("unread.eth", {
+        owner: staleOwner,
+        ownerOf: staleOwner,
+        nameExpires: 1_700_000_000n,
+      });
+
+      expect(ownership).toEqual({
+        registryOwner: null,
+        isWrapped: false,
+        registrant: null,
+        expiry: null,
+      });
+    });
   });
 
   it("fetches ENS address previews", async () => {
