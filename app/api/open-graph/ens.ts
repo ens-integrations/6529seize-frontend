@@ -23,22 +23,96 @@ import { ens_normalize } from "@adraffy/ens-normalize";
 import * as contentHash from "@ensdomains/content-hash";
 import { toUnicode } from "punycode";
 import {
+  decodeFunctionResult,
+  encodeFunctionData,
   getAddress,
   isAddress,
+  toHex,
   zeroAddress,
   type Address,
   type Hex,
 } from "viem";
-import { labelhash, namehash } from "viem/ens";
+import { labelhash, namehash, packetToBytes } from "viem/ens";
 
 const CHAIN_ID = 1;
 
+const UNIVERSAL_RESOLVER_ADDRESS =
+  "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe" as const satisfies Address;
+// ENSv2 contracts. Names that have not migrated are still owned in ENSv1, and
+// ENSv2 resolves them through ENSV1Resolver.
+const ENSV1_RESOLVER_ADDRESS =
+  "0x394D8EB4a4fDF599384DeAb25F31d111d755c398" as const satisfies Address;
+const ETH_REGISTRY_V2_ADDRESS =
+  "0xf60aba43E1f7F3DAB1186Ff03B561401C9Df85E2" as const satisfies Address;
+const UNIVERSAL_HELPER_ADDRESS =
+  "0x46AE127D14683Ac74eF151e46ae2117A1A25C676" as const satisfies Address;
 const ENS_REGISTRY_ADDRESS =
   "0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e" as const satisfies Address;
 const BASE_REGISTRAR_ADDRESS =
   "0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85" as const satisfies Address;
 const NAME_WRAPPER_ADDRESS =
   "0x060f1546642E67c485D56248201feA2f9AB1803C" as const satisfies Address;
+
+const V2_GRACE_PERIOD_SECONDS = 28 * 24 * 60 * 60;
+
+const NO_OWNERSHIP: EnsOwnership = {
+  registryOwner: null,
+  isWrapped: false,
+  registrant: null,
+  expiry: null,
+};
+
+// Tells viem to call CCIP-Read gateways itself, as its own ENS actions do.
+const LOCAL_BATCH_GATEWAY_URL = "x-batch-gateway:true";
+
+const UNIVERSAL_RESOLVER_ABI = [
+  {
+    name: "resolveWithGateways",
+    type: "function",
+    stateMutability: "view",
+    inputs: [
+      { name: "name", type: "bytes" },
+      { name: "data", type: "bytes" },
+      { name: "gateways", type: "string[]" },
+    ],
+    outputs: [
+      { name: "result", type: "bytes" },
+      { name: "resolver", type: "address" },
+    ],
+  },
+] as const;
+
+const ETH_REGISTRY_V2_ABI = [
+  {
+    name: "getState",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "anyId", type: "uint256" }],
+    outputs: [
+      {
+        name: "state",
+        type: "tuple",
+        components: [
+          { name: "status", type: "uint8" },
+          { name: "expiry", type: "uint64" },
+          { name: "latestOwner", type: "address" },
+          { name: "tokenId", type: "uint256" },
+          { name: "resource", type: "uint256" },
+        ],
+      },
+    ],
+  },
+] as const;
+
+const UNIVERSAL_HELPER_ABI = [
+  {
+    name: "findExactOwner",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "name", type: "bytes" }],
+    outputs: [{ name: "owner", type: "address" }],
+  },
+] as const;
 
 const PUBLIC_RESOLVER_ABI = [
   {
@@ -325,14 +399,113 @@ function safeNumber(value: bigint): number | null {
   return asNumber;
 }
 
-async function loadOwnership(
+function toDnsEncodedName(normalized: string): Hex {
+  return toHex(packetToBytes(normalized));
+}
+
+/** Contenthash record, read through the Universal Resolver. */
+async function fetchContenthash(
   normalized: string,
   node: Hex
+): Promise<ContenthashResult> {
+  const [result] = await getEthereumMainnetClient().readContract({
+    address: UNIVERSAL_RESOLVER_ADDRESS,
+    abi: UNIVERSAL_RESOLVER_ABI,
+    functionName: "resolveWithGateways",
+    args: [
+      toDnsEncodedName(normalized),
+      encodeFunctionData({
+        abi: PUBLIC_RESOLVER_ABI,
+        functionName: "contenthash",
+        args: [node],
+      }),
+      [LOCAL_BATCH_GATEWAY_URL],
+    ],
+  });
+  if (result === "0x") {
+    return null;
+  }
+  return decodeEnsContenthash(
+    decodeFunctionResult({
+      abi: PUBLIC_RESOLVER_ABI,
+      functionName: "contenthash",
+      data: result,
+    })
+  );
+}
+
+/** Ownership in ENSv2, or null for a name that has no owner there. */
+async function loadV2Ownership(
+  normalized: string
+): Promise<EnsOwnership | null> {
+  if (!isEthSecondLevel(normalized)) {
+    const owner = ensureChecksumAddress(
+      await getEthereumMainnetClient().readContract({
+        address: UNIVERSAL_HELPER_ADDRESS,
+        abi: UNIVERSAL_HELPER_ABI,
+        functionName: "findExactOwner",
+        args: [toDnsEncodedName(normalized)],
+      })
+    );
+    return owner
+      ? {
+          registryOwner: owner,
+          isWrapped: false,
+          registrant: null,
+          expiry: null,
+        }
+      : null;
+  }
+
+  const [label] = normalized.split(".");
+  const { latestOwner, expiry } = await getEthereumMainnetClient().readContract(
+    {
+      address: ETH_REGISTRY_V2_ADDRESS,
+      abi: ETH_REGISTRY_V2_ABI,
+      functionName: "getState",
+      args: [BigInt(labelhash(label!))],
+    }
+  );
+  // Unmigrated names are reserved in ENSv2 without an owner.
+  const registryOwner = ensureChecksumAddress(latestOwner);
+  if (!registryOwner) {
+    return null;
+  }
+
+  return {
+    registryOwner,
+    isWrapped: false,
+    registrant: null,
+    expiry: safeNumber(expiry),
+    gracePeriodEnds: safeNumber(expiry + BigInt(V2_GRACE_PERIOD_SECONDS)),
+  };
+}
+
+async function loadOwnership(
+  normalized: string,
+  node: Hex,
+  resolver: Address | null
 ): Promise<EnsOwnership> {
   const cacheKey = normalized.toLowerCase();
   const cached = ownershipCache.get(cacheKey);
   if (cached) {
     return cached;
+  }
+
+  try {
+    const v2Ownership = await loadV2Ownership(normalized);
+    if (v2Ownership) {
+      ownershipCache.set(cacheKey, v2Ownership);
+      return v2Ownership;
+    }
+  } catch {
+    // The name may have migrated, so its ENSv1 owner may be out of date.
+    return NO_OWNERSHIP;
+  }
+
+  // ENSv1 keeps old owners for expired names and for subnames of migrated ones.
+  if (resolver !== ENSV1_RESOLVER_ADDRESS) {
+    return NO_OWNERSHIP;
   }
 
   let registryOwner: string | null = null;
@@ -472,23 +645,8 @@ async function fetchEnsName(input: string): Promise<EnsNamePreview> {
         .catch(() => null),
       fetchEnsAvatarUrl(normalized),
       fetchTextRecords(normalized),
-      (async () => {
-        if (!resolver) {
-          return null;
-        }
-        try {
-          const raw = await getEthereumMainnetClient().readContract({
-            address: resolver as Address,
-            abi: PUBLIC_RESOLVER_ABI,
-            functionName: "contenthash",
-            args: [node],
-          });
-          return decodeEnsContenthash(raw);
-        } catch {
-          return null;
-        }
-      })(),
-      loadOwnership(normalized, node),
+      fetchContenthash(normalized, node).catch(() => null),
+      loadOwnership(normalized, node, resolver),
     ])) as [
       Address | null,
       string | null,
